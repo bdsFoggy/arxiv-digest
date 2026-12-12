@@ -1,8 +1,18 @@
 {
   "schema": 1,
-  "pending": null,
+  "pending": {
+    "started_at": "2026-12-12T14:06:13.912553+00:00",
+    "cutoff": "2026-12-10T14:06:13.912553+00:00",
+    "config_hash": "6c13c004e86dbadfc44b265c637188b5647ff65446ea7d28b91367b917aee12c",
+    "batches": {
+      "physics.optics": {
+        "done": false,
+        "papers": []
+      }
+    }
+  },
   "last_complete_at": "2026-12-11T14:12:52.187835+00:00",
   "last_complete_day": "2026-12-11",
-  "not_before": null,
+  "not_before": "2026-12-12T15:07:04.224184+00:00",
   "last_notice_day": "2026-09-17"
 }
