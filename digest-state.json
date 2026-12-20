@@ -1,8 +1,32 @@
 {
   "schema": 1,
-  "pending": null,
+  "pending": {
+    "started_at": "2026-12-20T04:10:58.152041+00:00",
+    "cutoff": "2026-12-18T04:10:58.152041+00:00",
+    "config_hash": "6c13c004e86dbadfc44b265c637188b5647ff65446ea7d28b91367b917aee12c",
+    "batches": {
+      "physics.optics": {
+        "done": true,
+        "papers": [],
+        "token": null,
+        "expiration": null,
+        "token_day": "2026-12-20"
+      },
+      "quant-ph": {
+        "done": true,
+        "papers": [],
+        "token": null,
+        "expiration": null,
+        "token_day": "2026-12-20"
+      },
+      "physics.app-ph": {
+        "done": false,
+        "papers": []
+      }
+    }
+  },
   "last_complete_at": "2026-12-19T04:27:57.157593+00:00",
   "last_complete_day": "2026-12-19",
-  "not_before": null,
+  "not_before": "2026-12-20T05:13:59.317670+00:00",
   "last_notice_day": "2026-09-17"
 }
