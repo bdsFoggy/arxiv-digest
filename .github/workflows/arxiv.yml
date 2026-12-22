@@ -10,12 +10,15 @@ on:
       - 'tests/**'
       - '.github/workflows/arxiv.yml'
   schedule:
-    # Beijing/Singapore time 08:00 (UTC 00:00). GitHub may introduce scheduling delay.
-    - cron: '0 0 * * *'
+    # UTC+8 after the Eastern midnight announcement. GitHub may delay delivery.
+    - cron: '37 5 * * *'
+    - cron: '17 8 * * *'
+    - cron: '27 11 * * *'
+    - cron: '7 14 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'resume = send digest; preview = full fetch, no email; diagnose = one OAI page'
+        description: 'resume = send digest; preview = full fetch, no email; diagnose = check RSS without email'
         type: choice
         default: resume
         options:
@@ -48,7 +51,7 @@ jobs:
           python-version: '3.11'
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Test recovery and OAI metadata handling
+      - name: Test RSS, OAI pagination and recovery
         run: python -m unittest discover -s tests -v
       - name: Restore recovery checkpoint
         id: restore
@@ -60,23 +63,20 @@ jobs:
         # Leave time for saving state even if a network call stalls.
         timeout-minutes: 12
         env:
-          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
-          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          SENDER_EMAIL: ${{ (github.event_name == 'schedule' || inputs.mode == 'resume') && secrets.SENDER_EMAIL || '' }}
+          SENDER_PASSWORD: ${{ (github.event_name == 'schedule' || inputs.mode == 'resume') && secrets.SENDER_PASSWORD || '' }}
           RUN_MODE: ${{ inputs.mode }}
           RUN_EVENT: ${{ github.event_name }}
         shell: bash
         run: |
-          if [ "$RUN_MODE" = "diagnose" ]; then
-            python -u arxiv_daily_digest_simple.py --diagnose
-          elif [ "$RUN_MODE" = "preview" ]; then
-            python -u arxiv_daily_digest_simple.py --dry-run
-          elif [ "$RUN_EVENT" = "push" ]; then
-            python -u arxiv_daily_digest_simple.py --source rss --scheduled
-          elif [ "$RUN_EVENT" = "schedule" ]; then
-            python -u arxiv_daily_digest_simple.py --source rss --scheduled
-          else
-            python -u arxiv_daily_digest_simple.py
-          fi
+          case "$RUN_EVENT:$RUN_MODE" in
+            schedule:|workflow_dispatch:resume) args=(--scheduled) ;;
+            push:) args=(--dry-run --scheduled) ;;
+            workflow_dispatch:preview) args=(--dry-run) ;;
+            workflow_dispatch:diagnose) args=(--diagnose) ;;
+            *) echo "Unexpected event or mode"; exit 1 ;;
+          esac
+          python -u arxiv_daily_digest_simple.py --source rss "${args[@]}"
       - name: Save recovery checkpoint even after failure
         if: ${{ always() && steps.restore.outcome == 'success' }}
         env:

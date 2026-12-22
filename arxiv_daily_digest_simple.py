@@ -4,6 +4,7 @@ Run normally to send the configured digest; --dry-run never sends mail.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import smtplib
@@ -12,7 +13,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
@@ -39,7 +40,8 @@ RUN_BUDGET_SECONDS = 600
 STATE_PATH = Path(os.getenv("DIGEST_STATE_PATH", "digest-state.json"))
 OUTPUT_DIR = Path(os.getenv("DIGEST_OUTPUT_DIR", "run-output"))
 BASE_URL = "https://export.arxiv.org/api/query?"
-SOURCE = 'oai'
+SOURCE = 'rss'
+EASTERN = ZoneInfo('America/New_York')
 OAI_URL = 'https://oaipmh.arxiv.org/oai?'
 OAI_NS = '{http://www.openarchives.org/OAI/2.0/}'
 RAW_NS = '{http://arxiv.org/OAI/arXivRaw/}'
@@ -352,7 +354,7 @@ def parse_retry_after(value):
                 tzinfo=timezone.utc
             )
 
-        seconds = int(
+        seconds = math.ceil(
             (
                 retry_datetime.astimezone(timezone.utc)
                 - utc_now()
@@ -460,7 +462,9 @@ def parse_entry(entry, group_name, keywords):
 
     # 如果是 v2/v3 且首次发布时间早于检索窗口，
     # 明确标记为重要版本更新
-    if version > 1 and published_datetime < cutoff:
+    if getattr(entry, 'announcement', False):
+        status = "版本更新" if version > 1 else "新 arXiv 预印本"
+    elif version > 1 and published_datetime < cutoff:
         status = "重要版本更新"
     elif version > 1:
         status = f"新预印本（当前 v{version}）"
@@ -483,6 +487,7 @@ def parse_entry(entry, group_name, keywords):
         "arxiv_id": arxiv_id,
         "base_arxiv_id": base_arxiv_id,
         "version": version,
+        "announcement": getattr(entry, "announcement", False),
         "published_datetime": published_datetime,
         "updated_datetime": updated_datetime,
         "published": published_datetime.strftime(
@@ -515,11 +520,12 @@ def merge_paper(existing, incoming):
         set(existing["categories"] + incoming["categories"])
     )
 
-    # 保留版本号更高或更新时间更新的记录
-    if (
-        incoming["updated_datetime"]
-        > existing["updated_datetime"]
-    ):
+    # A version's announcement can be days later than its submission.
+    # Prefer higher versions, then precise version metadata over RSS.
+    def rank(p):
+        return (p['version'], not p.get('announcement'), p['updated_datetime'])
+
+    if rank(incoming) > rank(existing):
         preserved_groups = existing["groups"]
         preserved_keywords = existing["keywords"]
         preserved_categories = existing["categories"]
@@ -604,8 +610,10 @@ def format_digest(grouped_entries, search_state):
         "📚 arXiv 光子学与量子信息论文更新",
         "",
         f"生成时间：{generated_time}",
-        f"检索范围：最近 {DAYS_BACK} 天内首次发布或更新",
-        "排序依据：arXiv lastUpdatedDate",
+        (f"公告日期（美国东部）：{search_state['rss_day']}，补查起点：{get_cutoff_datetime():%Y-%m-%d %H:%M UTC}"
+         if SOURCE == 'rss' else f"检索范围：自 {get_cutoff_datetime():%Y-%m-%d %H:%M UTC} 起"),
+        ("数据来源：arXiv 每日 RSS 公告，缺失日期按 OAI-PMH 版本记录补查"
+         if SOURCE == 'rss' else "排序依据：arXiv lastUpdatedDate"),
     ]
 
     if incomplete:
@@ -658,7 +666,7 @@ def format_digest(grouped_entries, search_state):
             )
         else:
             lines.append(
-                f"🛑 最近 {DAYS_BACK} 天内，"
+                f"🛑 本次检索范围内，"
                 "arXiv 上没有找到首次发布或更新且匹配关键词的论文。"
             )
 
@@ -682,12 +690,11 @@ def format_digest(grouped_entries, search_state):
                 f"   arXiv：{paper['base_arxiv_id']} "
                 f"（当前 v{paper['version']}）"
             )
-            lines.append(
-                f"   首次提交：{paper['published']}"
-            )
-            lines.append(
-                f"   最近更新：{paper['updated']}"
-            )
+            if paper.get('announcement'):
+                lines.append(f"   公告时间：{paper['updated']}")
+            else:
+                lines.append(f"   首次提交：{paper['published']}")
+                lines.append(f"   最近更新：{paper['updated']}")
             lines.append(
                 "   匹配主题："
                 + "；".join(paper["groups"])
@@ -815,7 +822,7 @@ def decode_papers(papers):
 
 
 def config_hash():
-    value = [2, SOURCE, KEYWORD_GROUPS, CATEGORIES, STRICT_CATEGORY_MODE, KEYWORDS_PER_QUERY]
+    value = [3 if SOURCE == "rss" else 2, SOURCE, KEYWORD_GROUPS, CATEGORIES, STRICT_CATEGORY_MODE, KEYWORDS_PER_QUERY]
     return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
 
@@ -879,9 +886,9 @@ class Client:
         atomic_json(STATE_PATH, self.state)
         raise Deferred(f'{reason}; next API request no earlier than {until.isoformat()}')
 
-    def slot(self, bypass_cooldown=False):
+    def slot(self):
         until = parse_arxiv_datetime(self.state.get('not_before'))
-        if not bypass_cooldown and until and until > self.now():
+        if until and until > self.now():
             raise Deferred(f'Server cooldown remains active until {until.isoformat()}')
         pause = 0 if self.last_start is None else max(
             0, REQUEST_INTERVAL_SECONDS - (self.clock() - self.last_start))
@@ -912,16 +919,16 @@ class Client:
         log(f'Retry-After={record["headers"].get("retry-after", "absent")}; '
             f'X-Cache={record["headers"].get("x-cache", "absent")}')
 
-    def fetch(self, url, validator=validate_feed, bypass_cooldown=False):
+    def fetch(self, url, validator=validate_feed):
         # Only 5xx / transport / invalid XML get one short retry.
         # A 429/403 opens one GLOBAL circuit immediately. No endpoint/IP switching.
         for attempt in (1, 2):
-            self.slot(bypass_cooldown=bypass_cooldown)
+            self.slot()
             start = self.clock()
             log(f'API request {self.requests}, attempt {attempt}/2')
             try:
                 request = Request(url, headers={'User-Agent': USER_AGENT,
-                                               'Accept': 'application/atom+xml, application/xml'})
+                                               'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml'})
                 with self.opener(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
                     payload = response.read(MAX_RESPONSE_BYTES + 1)
                     if len(payload) > MAX_RESPONSE_BYTES:
@@ -943,10 +950,10 @@ class Client:
                 if error.code in (429, 403):
                     self.defer(f'HTTP {error.code}: globally stop further requests',
                                max(3600, retry_after or 0))
-                if error.code not in (500, 502, 503, 504):
-                    raise RuntimeError(f'HTTP {error.code}; requires query/access inspection') from error
                 if retry_after is not None:
                     self.defer(f'HTTP {error.code}: honor Retry-After', max(60, retry_after))
+                if error.code not in (500, 502, 503, 504):
+                    raise RuntimeError(f'HTTP {error.code}; requires query/access inspection') from error
                 if attempt == 2:
                     self.defer(f'HTTP {error.code} persisted after one retry')
             except (URLError, TimeoutError, OSError, InvalidFeed, ET.ParseError,
@@ -966,112 +973,105 @@ class BadResumptionToken(RuntimeError):
 
 
 def build_rss_url(category):
-    return f'https://export.arxiv.org/rss/{category}'
+    return f'https://rss.arxiv.org/rss/{category}'
+
+
+def rss_id(item):
+    # Some feeds only include the version in the description. Never build
+    # a link from a raw OAI identifier, or discard a legacy archive prefix.
+    ids = []
+    for field in ('guid', 'link', 'description'):
+        raw = (item.findtext(field) or '').strip()
+        raw = re.sub(r'^(?:oai:arxiv\.org:|arxiv:|https?://(?:www\.)?arxiv\.org/abs/)',
+                     '', raw, flags=re.I)
+        match = re.match(r'^(\d{4}\.\d{4,5}|[a-zA-Z.-]+/\d{7})(v[1-9]\d*)?(?=\s|$)', raw)
+        if match:
+            ids.append(match.groups())
+    versions = {version for _, version in ids if version}
+    if len({base for base, _ in ids}) != 1 or len(versions) > 1:
+        raise InvalidFeed('RSS item has missing or conflicting arXiv identifiers')
+    return ids[0][0] + next(iter(versions), '')
 
 
 def validate_rss(payload):
-    # Parse arXiv's RSS XML directly.  Some runner environments/versions of
-    # feedparser return an empty entries list for this RSS format even when
-    # the document contains many <item> elements.
     root = ET.fromstring(payload)
-    items = root.findall('.//item')
+    channel = root.find('channel')
+    if root.tag != 'rss' or channel is None:
+        raise InvalidFeed('Missing RSS channel')
+    published = parse_arxiv_datetime(channel.findtext('pubDate'))
+    if not published:
+        raise InvalidFeed('Missing RSS announcement date')
+    day = published.astimezone(EASTERN).date()
+    items = channel.findall('item')
     if not items:
-        raise InvalidFeed('RSS XML contains zero <item> elements')
-
+        # arXiv has weekend and holiday feeds. A blank error document
+        # must not count as an announcement with zero articles.
+        if not all((channel.findtext(k) or '').strip() for k in ('title', 'link', 'description')):
+            raise InvalidFeed('Incomplete empty RSS channel')
+        if not parse_arxiv_datetime(channel.findtext('lastBuildDate')):
+            raise InvalidFeed('Undated empty RSS channel')
     entries = []
-    dc_creator = '{http://purl.org/dc/elements/1.1/}creator'
     for item in items:
-        link = (item.findtext('link') or '').strip()
-        guid = (item.findtext('guid') or link).strip()
         title = (item.findtext('title') or '').strip()
-        summary = (item.findtext('description') or '').strip()
-        published = (item.findtext('pubDate') or '').strip()
-        categories = [
-            (node.text or '').strip()
-            for node in item.findall('category')
-            if (node.text or '').strip()
-        ]
-        if not guid or not title or not published:
-            raise InvalidFeed('RSS item is missing guid, title, or pubDate')
+        when = parse_arxiv_datetime(item.findtext('pubDate'))
+        categories = [n.text.strip() for n in item.findall('category') if (n.text or '').strip()]
+        if not title or not categories or not when:
+            raise InvalidFeed('Missing RSS title, category or announcement date')
+        author = (item.findtext('{http://purl.org/dc/elements/1.1/}creator') or '').strip()
         entries.append(SimpleNamespace(
-            id=guid,
-            title=title,
-            summary=summary,
-            published=published,
-            updated=published,
-            authors=[SimpleNamespace(
-                name=(item.findtext(dc_creator) or '').strip()
-            )] if item.findtext(dc_creator) else [],
-            tags=[{'term': category} for category in categories],
-        ))
-    return SimpleNamespace(entries=entries)
+            id=rss_id(item), title=title, announcement=True,
+            summary=(item.findtext('description') or '').strip(),
+            published=when.isoformat(), updated=when.isoformat(),
+            authors=[SimpleNamespace(name=author)] if author else [],
+            tags=[{'term': c} for c in categories]))
+    return SimpleNamespace(entries=entries, day=day)
 
 
-def collect_rss(client, category, progress):
-    log(f'RSS {category}')
-    try:
-        feed = client.fetch(build_rss_url(category), validate_rss)
-    except (Deferred, RuntimeError, InvalidFeed, ValueError) as primary_error:
-        # A failed RSS response is retried through the alternate host and then
-        # through the category Atom endpoint.  Each fallback bypasses the
-        # cooldown caused by the failed RSS response.
-        fallback_url = f'https://rss.arxiv.org/rss/{category}'
-        log(f'RSS {category} primary failed: {primary_error}; trying {fallback_url}')
-        try:
-            feed = client.fetch(fallback_url, validate_rss, bypass_cooldown=True)
-        except (Deferred, RuntimeError, InvalidFeed, ValueError) as fallback_error:
-            api_url = BASE_URL + urlencode({
-                'search_query': f'cat:{category}',
-                'sortBy': 'lastUpdatedDate',
-                'sortOrder': 'descending',
-                'start': 0,
-                'max_results': PAGE_SIZE,
-            })
-            log(f'RSS {category} fallback failed: {fallback_error}; using category Atom API')
-            feed = client.fetch(api_url, bypass_cooldown=True)
-            if not getattr(feed, 'entries', None):
-                raise RuntimeError(
-                    f'RSS and category Atom fallback returned no entries for {category}'
-                ) from fallback_error
-    papers = {}
-def collect_rss(client, category, progress):
-    log(f'RSS {category}')
-    try:
-        feed = client.fetch(build_rss_url(category), validate_rss)
-    except (Deferred, RuntimeError, InvalidFeed, ValueError) as primary_error:
-        # RSS can return HTTP 200 with an empty/invalid cached document.
-        # Retry the alternate host, then use one category Atom request.
-        fallback_url = f'https://rss.arxiv.org/rss/{category}'
-        log(f'RSS {category} primary failed: {primary_error}; trying {fallback_url}')
-        try:
-            feed = client.fetch(fallback_url, validate_rss, bypass_cooldown=True)
-        except (Deferred, RuntimeError, InvalidFeed, ValueError) as fallback_error:
-            api_url = BASE_URL + urlencode({
-                'search_query': f'cat:{category}',
-                'sortBy': 'lastUpdatedDate',
-                'sortOrder': 'descending',
-                'start': 0,
-                'max_results': PAGE_SIZE,
-            })
-            log(f'RSS {category} fallback failed: {fallback_error}; using category Atom API')
-            feed = client.fetch(api_url, bypass_cooldown=True)
-            if not getattr(feed, 'entries', None):
-                raise RuntimeError(
-                    f'RSS and category Atom fallback returned no entries for {category}'
-                ) from fallback_error
-    papers = {}
-    for entry in feed.entries:
-        paper = None
+def merge_entries(papers, entries):
+    for entry in entries:
         for group, keywords in KEYWORD_GROUPS.items():
-            candidate = parse_entry(entry, group, keywords)
-            if candidate:
-                key = candidate['base_arxiv_id']
-                paper = merge_paper(papers[key], candidate) if key in papers else candidate
-                papers[key] = paper
-    progress.update(done=True, papers=encode_papers(list(papers.values())),
-                    token=None, expiration=None, token_day=client.now().date().isoformat())
-    atomic_json(STATE_PATH, client.state)
+            paper = parse_entry(entry, group, keywords)
+            if paper:
+                key = paper['base_arxiv_id']
+                papers[key] = merge_paper(papers[key], paper) if key in papers else paper
 
+
+def collect_rss(client, category, progress):
+    cycle = client.state['pending']
+    day = date.fromisoformat(cycle['rss_day'])
+    papers = {p['base_arxiv_id']: p for p in decode_papers(progress.get('papers', []))}
+    if progress.get('feed_day') != day.isoformat():
+        log(f'RSS {category} for {day}')
+        feed = client.fetch(build_rss_url(category), validate_rss)
+        if feed.day != day:
+            raise Deferred(f'RSS dated {feed.day}, expected {day}; wait for publication')
+        if feed.entries and not any(category in get_entry_categories(e) for e in feed.entries):
+            raise InvalidFeed(f'RSS category mismatch for {category}')
+        if not feed.entries:
+            log(f'Empty dated channel on {day} ({day:%A})')
+        previous = progress.get('feed_day') or client.state.get('last_rss_day')
+        gap = not previous or (day - date.fromisoformat(previous)).days > 1
+        # Weekday empty channels may be legitimate holidays. Verify them
+        # against version metadata, without retrying an empty feed.
+        if gap or (not feed.entries and day.weekday() < 5) or len(feed.entries) >= 2000:
+            progress['history'] = {'done': False, 'papers': [],
+                                   'until': client.now().date().isoformat()}
+        merge_entries(papers, feed.entries)
+        progress.update(feed_day=day.isoformat(), papers=encode_papers(papers.values()))
+        atomic_json(STATE_PATH, client.state)
+
+    # RSS is a single announcement day's snapshot. A date gap needs a real
+    # historical query. Do not fall through to another host on HTTP errors.
+    history = progress.get('history')
+    if history is not None:
+        if not history['done']:
+            collect_oai(client, category, history)
+        for paper in decode_papers(history['papers']):
+            key = paper['base_arxiv_id']
+            papers[key] = merge_paper(papers[key], paper) if key in papers else paper
+        progress.pop('history')
+    progress.update(done=True, papers=encode_papers(papers.values()))
+    atomic_json(STATE_PATH, client.state)
 
 
 def build_oai_url(category, lower, upper, token=None):
@@ -1150,14 +1150,14 @@ def validate_oai(payload):
 def collect_oai(client, category, progress):
     cycle = client.state['pending']
     lower = parse_arxiv_datetime(cycle['cutoff']).date().isoformat()
-    upper = cycle.setdefault('oai_until', client.now().date().isoformat())
+    upper = progress.get('until') or cycle.setdefault('oai_until', client.now().date().isoformat())
     token = progress.get('token')
     expiration = parse_arxiv_datetime(progress.get('expiration'))
     if token and (progress.get('token_day') != client.now().date().isoformat()
                   or (expiration and expiration <= client.now())):
         log(f'OAI token expired for {category}; restart the same date range')
         progress.clear()
-        progress.update(done=False, papers=[])
+        progress.update(done=False, papers=[], until=upper)
         token = None
     papers = {p['base_arxiv_id']: p for p in decode_papers(progress.get('papers', []))}
     seen_tokens = {token} if token else set()
@@ -1167,17 +1167,12 @@ def collect_oai(client, category, progress):
             feed = client.fetch(build_oai_url(category, lower, upper, token), validate_oai)
         except BadResumptionToken as error:
             progress.clear()
-            progress.update(done=False, papers=[])
+            progress.update(done=False, papers=[], until=upper)
             atomic_json(STATE_PATH, client.state)
             raise Deferred('OAI token rejected; saved range will restart next run') from error
         if feed.token and feed.token in seen_tokens:
             raise InvalidFeed('Repeated OAI token; cannot certify coverage')
-        for entry in feed.entries:
-            for group, keywords in KEYWORD_GROUPS.items():
-                paper = parse_entry(entry, group, keywords)
-                if paper:
-                    key = paper['base_arxiv_id']
-                    papers[key] = merge_paper(papers[key], paper) if key in papers else paper
+        merge_entries(papers, feed.entries)
         token = feed.token
         if token:
             seen_tokens.add(token)
@@ -1285,9 +1280,17 @@ def run(args):
     global _CUTOFF, _CLIENT
     state = load_state()
     today = local_now().date().isoformat()
-    if args.scheduled and not state['pending'] and state.get('last_complete_day') == today:
+    now = utc_now()
+    rss_day = now.astimezone(EASTERN).date().isoformat()
+    if args.scheduled and (state.get('last_complete_day') == today or
+                           (SOURCE == 'rss' and state.get('last_rss_day') == rss_day)):
         log('Today already completed; no arXiv requests and no duplicate email')
-        write_summary('ALREADY_COMPLETE', '今天已完成日报，本次恢复检查无需请求 arXiv。')
+        write_summary('ALREADY_COMPLETE', '今天已完成日报，本次无需请求 arXiv。')
+        return 0
+    until = parse_arxiv_datetime(state.get('not_before'))
+    if args.scheduled and until and until > now:
+        log(f'Waiting for cooldown until {until.isoformat()}; no requests')
+        write_summary('COOLDOWN', f'冷却至 {until.isoformat()}，保留补查进度，本次不发送邮件。')
         return 0
     if not args.dry_run and not args.diagnose:
         validate_email_config()
@@ -1300,6 +1303,8 @@ def run(args):
                 now = utc_now()
                 _CLIENT.fetch(build_oai_url(group, (now - timedelta(days=DAYS_BACK)).date().isoformat(),
                                             now.date().isoformat()), validate_oai)
+            elif SOURCE == 'rss':
+                _CLIENT.fetch(build_rss_url(group), validate_rss)
             else:
                 _CLIENT.fetch(build_arxiv_url(build_search_query(keywords), 0))
             write_summary('DIAGNOSTIC_OK', '诊断请求成功；此结果不代表完整检索已完成。')
@@ -1313,7 +1318,15 @@ def run(args):
     if cycle['config_hash'] != config_hash():
         # Preserve the uncovered time range, but recompute results under new settings.
         cycle['batches'] = {}
+        cycle.pop('oai_until', None)
         cycle['config_hash'] = config_hash()
+        atomic_json(STATE_PATH, state)
+    if SOURCE == 'rss' and cycle.get('rss_day') != rss_day:
+        # Refresh yesterday's completed categories as well as failed ones.
+        # Keep earlier matches and the original backfill window.
+        cycle['rss_day'] = rss_day
+        for progress in cycle['batches'].values():
+            progress['done'] = False
         atomic_json(STATE_PATH, state)
     _CUTOFF = parse_arxiv_datetime(cycle['cutoff'])
     log(f'Fixed recovery cutoff {_CUTOFF.isoformat()}; '
@@ -1331,7 +1344,7 @@ def run(args):
             log(f'INCOMPLETE: {reason}')
             break
     incomplete = reason is not None
-    search_state = {'aborted': incomplete, 'failed_batches': []}
+    search_state = {'aborted': incomplete, 'failed_batches': [], 'rss_day': rss_day}
     if incomplete:
         for key, group, number, keywords in batch_specs():
             if not cycle['batches'].get(key, {}).get('done'):
@@ -1344,8 +1357,8 @@ def run(args):
         body = body.replace('排序依据：arXiv lastUpdatedDate',
                             '数据来源：arXiv OAI-PMH；按论文版本提交时间排序，关键词在本地匹配')
         body = body.replace('个关键词批次', '个学科批次')
-    body = body.replace(f'检索范围：最近 {DAYS_BACK} 天内首次发布或更新',
-                        f'检索范围：自 {_CUTOFF.strftime("%Y-%m-%d %H:%M UTC")} 起发布或更新（含故障补查）')
+    if SOURCE == 'rss':
+        body = body.replace('个关键词批次', '个学科批次')
     body = body.replace('在完整重试后仍因 API 限流或服务端故障失败。',
                         '尚未完成，包含失败批次和因此暂未请求的批次。')
     body = body.replace('为避免持续触发 429/503，程序已提前停止后续 API 请求。',
@@ -1368,9 +1381,10 @@ def run(args):
         log('INCOMPLETE: no email sent; saved checkpoint for recovery')
     if not incomplete:
         # Never advance coverage on partial retrieval or before SMTP success.
-        state['last_complete_at'] = cycle['started_at']
-        state['last_complete_day'] = parse_arxiv_datetime(cycle['started_at']).astimezone(
-            LOCAL_TIMEZONE).date().isoformat()
+        state['last_complete_at'] = now.isoformat() if SOURCE == 'rss' else cycle['started_at']
+        state['last_complete_day'] = local_now().date().isoformat()
+        if SOURCE == 'rss':
+            state['last_rss_day'] = rss_day
         state['pending'] = None
         state['not_before'] = None
     atomic_json(STATE_PATH, state)
@@ -1387,7 +1401,7 @@ def main():
     parser.add_argument('--initial-days', type=int, default=7,
                         help='First installation backfill; later runs use durable coverage')
     parser.add_argument('--source', choices=('rss', 'oai', 'api'), default='rss',
-                        help='Official OAI metadata by default; api is the legacy search service')
+                        help='Daily RSS with paginated OAI backfill by default')
     args = parser.parse_args()
     SOURCE = args.source
     if args.initial_days < DAYS_BACK:
